@@ -622,30 +622,16 @@ hr.divider{border:none;border-top:1px solid var(--border);margin:20px 0}
 <script>
 // ─── AUTH ─────────────────────────────────────────────────────────
 
-// Simple hash for password storage (not crypto-grade, but fine for a private dashboard)
-async function hashPassword(password) {
-  const buf  = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(password));
-  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('');
-}
-
-function getUsers() {
-  const raw = localStorage.getItem('sf_users');
-  if (raw) return JSON.parse(raw);
-  // Default admin — password: "admin" (user must change this)
-  return [{username:'admin', passwordHash:'8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918', role:'admin'}];
-}
-
-function saveUsers(users) {
-  localStorage.setItem('sf_users', JSON.stringify(users));
-}
+// API base loaded early so login can use it before state is set up
+const _savedApiBase = localStorage.getItem('sf_api_base') || 'http://localhost:5000';
 
 function getSession() {
   const raw = sessionStorage.getItem('sf_session');
   return raw ? JSON.parse(raw) : null;
 }
 
-function setSession(user) {
-  sessionStorage.setItem('sf_session', JSON.stringify({username: user.username, role: user.role}));
+function setSession(data) {
+  sessionStorage.setItem('sf_session', JSON.stringify(data));
 }
 
 function clearSession() {
@@ -656,30 +642,53 @@ async function doLogin() {
   const username = document.getElementById('login-username').value.trim();
   const password = document.getElementById('login-password').value;
   const errEl    = document.getElementById('login-error');
+  const btn      = document.querySelector('#login-screen .btn-primary');
   errEl.style.display = 'none';
 
   if (!username || !password) {
-    errEl.textContent = 'Please enter your username and password.';
-    errEl.style.display = '';
+    errEl.textContent    = 'Please enter your username and password.';
+    errEl.style.display  = '';
     return;
   }
 
-  const hash  = await hashPassword(password);
-  const users = getUsers();
-  const user  = users.find(u => u.username === username && u.passwordHash === hash);
+  btn.disabled      = true;
+  btn.textContent   = 'Signing in…';
 
-  if (!user) {
-    errEl.textContent = 'Incorrect username or password.';
+  try {
+    const res  = await fetch(`${_savedApiBase}/api/auth/login`, {
+      method:  'POST',
+      headers: {'Content-Type': 'application/json'},
+      body:    JSON.stringify({username, password}),
+    });
+    const data = await res.json();
+
+    if (!data.success) {
+      errEl.textContent   = data.error || 'Incorrect username or password.';
+      errEl.style.display = '';
+      document.getElementById('login-password').value = '';
+    } else {
+      setSession({token: data.token, username: data.username, role: data.role});
+      showApp({username: data.username, role: data.role});
+    }
+  } catch(e) {
+    errEl.textContent   = 'Could not reach the server. Check your API URL in Settings.';
     errEl.style.display = '';
-    document.getElementById('login-password').value = '';
-    return;
   }
 
-  setSession(user);
-  showApp(user);
+  btn.disabled    = false;
+  btn.textContent = 'Sign In';
 }
 
-function doLogout() {
+async function doLogout() {
+  const session = getSession();
+  if (session?.token) {
+    try {
+      await fetch(`${state.apiBase}/api/auth/logout`, {
+        method:  'POST',
+        headers: {'Authorization': `Bearer ${session.token}`},
+      });
+    } catch(_) {}
+  }
   clearSession();
   document.getElementById('app').style.display = 'none';
   document.getElementById('login-screen').classList.remove('hidden');
@@ -693,43 +702,44 @@ function showApp(user) {
   document.getElementById('app').style.display = 'grid';
   document.getElementById('sidebar-user').textContent = `${user.username} · ${user.role}`;
 
-  // Hide user management for non-admins
   const usersNavBtn = document.querySelector('[data-page="users"]');
-  if (user.role !== 'admin') {
-    usersNavBtn.style.display = 'none';
-  } else {
-    usersNavBtn.style.display = '';
-  }
+  usersNavBtn.style.display = user.role === 'admin' ? '' : 'none';
 
+  syncFromServer();
   pollBotStatus();
-  setInterval(pollBotStatus, 5000);
-  renderDashboard();
-  renderBotsList();
+  setInterval(pollBotStatus, 8000);
   document.getElementById('api-url').value    = state.apiBase;
   document.getElementById('api-secret').value = state.secret;
 }
 
 // ─── USERS PAGE ───────────────────────────────────────────────────
 
-function renderUsersList() {
+async function renderUsersList() {
   const session = getSession();
-  const users   = getUsers();
   const el      = document.getElementById('users-list');
-  el.innerHTML  = users.map((u, i) => `
-    <div class="user-row">
-      <div class="user-avatar">${u.username[0].toUpperCase()}</div>
-      <div class="user-info">
-        <div class="user-name">${u.username} ${u.username === session.username ? '<span class="chip chip-blue" style="font-size:10px;padding:2px 8px">You</span>' : ''}</div>
-        <div class="user-role">${u.role}</div>
-      </div>
-      ${u.username !== session.username ? `<button class="btn btn-danger btn-sm" onclick="deleteUser(${i})">Remove</button>` : ''}
-    </div>`).join('');
+  el.innerHTML  = '<div style="color:var(--muted);font-family:var(--mono);font-size:13px;padding:8px">Loading…</div>';
+  try {
+    const res  = await _apiFetch(`${state.apiBase}/api/users`);
+    const data = await res.json();
+    if (!data.success) { el.innerHTML = `<div style="color:var(--red);font-family:var(--mono);font-size:13px">${data.error}</div>`; return; }
+    el.innerHTML = data.users.map(u => `
+      <div class="user-row">
+        <div class="user-avatar">${u.username[0].toUpperCase()}</div>
+        <div class="user-info">
+          <div class="user-name">${u.username} ${u.username === session.username ? '<span class="chip chip-blue" style="font-size:10px;padding:2px 8px">You</span>' : ''}</div>
+          <div class="user-role">${u.role}</div>
+        </div>
+        ${u.username !== session.username ? `<button class="btn btn-danger btn-sm" onclick="deleteUser('${u.username}')">Remove</button>` : ''}
+      </div>`).join('');
+  } catch(e) {
+    el.innerHTML = '<div style="color:var(--red);font-family:var(--mono);font-size:13px">Could not load users</div>';
+  }
 }
 
 function openAddUserModal() {
   document.getElementById('new-user-username').value = '';
   document.getElementById('new-user-password').value = '';
-  document.getElementById('new-user-role').value = 'admin';
+  document.getElementById('new-user-role').value     = 'admin';
   document.getElementById('add-user-error').style.display = 'none';
   openModal('add-user-modal');
 }
@@ -739,33 +749,45 @@ async function saveNewUser() {
   const password = document.getElementById('new-user-password').value;
   const role     = document.getElementById('new-user-role').value;
   const errEl    = document.getElementById('add-user-error');
+  errEl.style.display = 'none';
 
   if (!username || !password) {
     errEl.textContent = 'Username and password are required.';
     errEl.style.display = ''; return;
   }
 
-  const users = getUsers();
-  if (users.find(u => u.username === username)) {
-    errEl.textContent = 'That username already exists.';
-    errEl.style.display = ''; return;
+  try {
+    const res  = await _apiFetch(`${state.apiBase}/api/users`, {
+      method: 'POST',
+      body:   JSON.stringify({username, password, role}),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      errEl.textContent = data.error || 'Failed to create user.';
+      errEl.style.display = ''; return;
+    }
+    renderUsersList();
+    closeModal('add-user-modal');
+    toast(`User "${username}" created`, 'success');
+  } catch(e) {
+    errEl.textContent = 'Could not reach server.';
+    errEl.style.display = '';
   }
-
-  const passwordHash = await hashPassword(password);
-  users.push({ username, passwordHash, role });
-  saveUsers(users);
-  renderUsersList();
-  closeModal('add-user-modal');
-  toast(`User "${username}" created`, 'success');
 }
 
-function deleteUser(index) {
-  const users = getUsers();
-  const name  = users[index].username;
-  users.splice(index, 1);
-  saveUsers(users);
-  renderUsersList();
-  toast(`User "${name}" removed`, 'error');
+async function deleteUser(username) {
+  try {
+    const res  = await _apiFetch(`${state.apiBase}/api/users/${encodeURIComponent(username)}`, {method: 'DELETE'});
+    const data = await res.json();
+    if (data.success) {
+      renderUsersList();
+      toast(`User "${username}" removed`, 'error');
+    } else {
+      toast(data.error || 'Failed to remove user', 'error');
+    }
+  } catch(e) {
+    toast('Could not reach server', 'error');
+  }
 }
 
 async function changeOwnPassword() {
@@ -774,20 +796,29 @@ async function changeOwnPassword() {
   if (!newPw)           { toast('Enter a new password', 'error'); return; }
   if (newPw !== confPw) { toast('Passwords do not match', 'error'); return; }
 
-  const session      = getSession();
-  const users        = getUsers();
-  const user         = users.find(u => u.username === session.username);
-  user.passwordHash  = await hashPassword(newPw);
-  saveUsers(users);
-  document.getElementById('change-pw-new').value     = '';
-  document.getElementById('change-pw-confirm').value = '';
-  toast('Password updated!', 'success');
+  try {
+    const res  = await _apiFetch(`${state.apiBase}/api/users/change-password`, {
+      method: 'POST',
+      body:   JSON.stringify({newPassword: newPw}),
+    });
+    const data = await res.json();
+    if (data.success) {
+      document.getElementById('change-pw-new').value     = '';
+      document.getElementById('change-pw-confirm').value = '';
+      toast('Password updated!', 'success');
+    } else {
+      toast(data.error || 'Failed to update password', 'error');
+    }
+  } catch(e) {
+    toast('Could not reach server', 'error');
+  }
 }
 
 // ─── STATE ────────────────────────────────────────────────────────
 const API_BASE = null; // unused — see state.apiBase below
 
 let state = {
+
   templates: [
     {
       id:'t1', name:'Gaming Community', icon:'🎮',
@@ -924,8 +955,9 @@ function renderTemplatesList() {
   }).join('');
 }
 
-function deleteTemplate(id) {
+async function deleteTemplate(id) {
   state.templates = state.templates.filter(t => t.id !== id);
+  try { await _apiFetch(`${state.apiBase}/api/templates/${id}`, { method: 'DELETE' }); } catch(e) {}
   renderTemplatesList();
   renderDashboard();
   toast('Template deleted', 'error');
@@ -1056,13 +1088,17 @@ function toggleModalBot(botId) {
   renderModalBots();
 }
 
-function saveTemplate() {
+async function saveTemplate() {
   const {template, isNew} = state.editingTemplate;
-  template.name = document.getElementById('tm-name').value || 'Unnamed Server';
-  template.icon = document.getElementById('tm-icon').value || '🖥️';
+  template.name        = document.getElementById('tm-name').value || 'Unnamed Server';
+  template.icon        = document.getElementById('tm-icon').value || '🖥️';
   template.description = document.getElementById('tm-desc').value;
   if (isNew) state.templates.push(template);
   else { const idx = state.templates.findIndex(t => t.id === template.id); state.templates[idx] = template; }
+  // Persist to server
+  try {
+    await _apiFetch(`${state.apiBase}/api/templates`, { method: 'POST', body: JSON.stringify(template) });
+  } catch(e) {}
   renderTemplatesList();
   renderDashboard();
   closeModal('template-modal');
@@ -1174,13 +1210,15 @@ function renderBotsList() {
     </div>`).join('');
 }
 
-function addCustomBot() {
+async function addCustomBot() {
   const name = document.getElementById('custom-bot-name').value.trim();
-  const id = document.getElementById('custom-bot-id').value.trim();
+  const id   = document.getElementById('custom-bot-id').value.trim();
   if (!name || !id) { toast('Enter both name and client ID', 'error'); return; }
-  state.popularBots.push({id:'custom-'+Date.now(), name, icon:'🤖', desc:'Custom bot', clientId:id});
+  const newBot = {id:'custom-'+Date.now(), name, icon:'🤖', desc:'Custom bot', clientId:id};
+  state.popularBots.push(newBot);
+  try { await _apiFetch(`${state.apiBase}/api/custom-bots`, { method: 'POST', body: JSON.stringify(newBot) }); } catch(e) {}
   document.getElementById('custom-bot-name').value = '';
-  document.getElementById('custom-bot-id').value = '';
+  document.getElementById('custom-bot-id').value   = '';
   renderBotsList();
   toast(`Custom bot "${name}" added to library`, 'success');
 }
@@ -1223,18 +1261,13 @@ function showImportPreview(tmpl) {
   document.getElementById('import-save-btn').style.display = '';
 }
 
-function saveImportedTemplate() {
+async function saveImportedTemplate() {
   if (!_importedTemplateData) return;
   const name = document.getElementById('import-save-name').value.trim() || _importedTemplateData.name;
   const icon = document.getElementById('import-save-icon').value.trim() || '🖥️';
-  const tmpl = {
-    ..._importedTemplateData,
-    id: 't' + Date.now(),
-    name,
-    icon,
-    bots: [],
-  };
+  const tmpl = { ..._importedTemplateData, id: 't' + Date.now(), name, icon, bots: [] };
   state.templates.push(tmpl);
+  try { await _apiFetch(`${state.apiBase}/api/templates`, { method: 'POST', body: JSON.stringify(tmpl) }); } catch(e) {}
   renderTemplatesList();
   renderDashboard();
   closeModal('import-modal');
@@ -1255,43 +1288,33 @@ function saveSettings() {
   pollBotStatus();
 }
 
-// ─── BOT STATUS POLLING ──────────────────────────────────────────
-state.apiBase = 'http://localhost:5000';
-
-async function pollBotStatus() {
-  const dot  = document.getElementById('status-dot');
-  const text = document.getElementById('status-text');
-  try {
-    const res  = await fetch(`${state.apiBase}/api/status`);
-    const data = await res.json();
-    if (data.ready) {
-      dot.style.background  = 'var(--green)';
-      text.textContent      = `${data.botName} · ${data.guilds} guild${data.guilds!==1?'s':''}`;
-    } else {
-      dot.style.background  = 'var(--yellow)';
-      text.textContent      = 'bot connecting…';
-    }
-  } catch(e) {
-    dot.style.background = 'var(--red)';
-    if (window.location.protocol === 'file:') {
-      text.textContent = '⚠ open via http://localhost:8080 — see instructions';
-    } else {
-      text.textContent = 'bot offline · is bot.py running?';
-    }
-  }
-}
-
-// ─── BOT STATUS POLLING ──────────────────────────────────────────
-
-// Load saved settings from localStorage
-state.apiBase = localStorage.getItem('sf_api_base') || 'http://localhost:5000';
-state.secret  = localStorage.getItem('sf_secret')  || '';
+// ─── BOT STATUS POLLING & API ────────────────────────────────────
 
 function _apiFetch(url, options = {}) {
-  // Attach secret header to every API call if set
+  const session = getSession();
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
-  if (state.secret) headers['X-Dashboard-Secret'] = state.secret;
+  if (session?.token)  headers['Authorization']      = `Bearer ${session.token}`;
+  if (state.secret)    headers['X-Dashboard-Secret'] = state.secret;
   return fetch(url, { ...options, headers });
+}
+
+async function syncFromServer() {
+  try {
+    const [tRes, sRes, bRes] = await Promise.all([
+      _apiFetch(`${state.apiBase}/api/templates`),
+      _apiFetch(`${state.apiBase}/api/servers`),
+      _apiFetch(`${state.apiBase}/api/custom-bots`),
+    ]);
+    const [tData, sData, bData] = await Promise.all([tRes.json(), sRes.json(), bRes.json()]);
+    if (tData.success) state.templates = tData.templates;
+    if (sData.success) state.servers   = sData.servers;
+    if (bData.success) {
+      bData.bots.forEach(b => {
+        if (!state.popularBots.find(x => x.id === b.id)) state.popularBots.push(b);
+      });
+    }
+    renderDashboard(); renderTemplatesList(); renderServersList(); renderBotsList();
+  } catch(e) {}
 }
 
 async function pollBotStatus() {
@@ -1299,6 +1322,7 @@ async function pollBotStatus() {
   const text = document.getElementById('status-text');
   try {
     const res  = await _apiFetch(`${state.apiBase}/api/status`);
+    if (res.status === 401) { doLogout(); return; }
     const data = await res.json();
     if (data.ready) {
       dot.style.background = 'var(--green)';
@@ -1309,55 +1333,31 @@ async function pollBotStatus() {
     }
   } catch(e) {
     dot.style.background = 'var(--red)';
-    text.textContent     = state.apiBase.includes('localhost')
-      ? 'bot offline · is bot.py running?'
-      : 'bot offline · check Railway logs';
+    text.textContent     = state.apiBase.includes('localhost') ? 'bot offline · is bot.py running?' : 'bot offline · check Railway logs';
   }
 }
 
-// Replace bare fetch calls in deploy/transfer/import with _apiFetch
-const _origDeployServer = deployServer;
 async function deployServer() {
   const guildId    = document.getElementById('deploy-guild-id').value.trim();
   const templateId = document.getElementById('deploy-template').value;
   if (!guildId)    { toast('Enter your Server ID', 'error'); return; }
   if (!templateId) { toast('Select a template', 'error'); return; }
-
-  const tmpl  = state.templates.find(t => t.id === templateId);
+  const tmpl   = state.templates.find(t => t.id === templateId);
   const target = document.getElementById('deploy-target').value.trim();
   const btn    = document.getElementById('deploy-btn');
-  btn.disabled = true;
-  deployStep(3);
-
+  btn.disabled = true; deployStep(3);
   try {
     const res  = await _apiFetch(`${state.apiBase}/api/setup-server`, {
-      method: 'POST',
-      body:   JSON.stringify({ guildId, template: tmpl, inviteTarget: target || null }),
+      method: 'POST', body: JSON.stringify({ guildId, template: tmpl, inviteTarget: target || null }),
     });
     const data = await res.json();
     if (data.success) {
-      state.servers.push({
-        id: 's' + Date.now(), name: data.serverName || tmpl.name, icon: tmpl.icon,
-        serverId: data.serverId, inviteLink: data.inviteLink,
-        status: 'active', createdAt: new Date().toISOString(), templateId: tmpl.id,
-      });
-      renderServersList(); renderDashboard();
-      closeModal('deploy-modal');
+      if (data.serverRecord) state.servers.push(data.serverRecord);
+      renderServersList(); renderDashboard(); closeModal('deploy-modal');
       toast('Server set up successfully!', 'success');
-      if (data.botInvites && data.botInvites.length > 0) {
-        setTimeout(() => {
-          data.botInvites.forEach(b => window.open(b.url, '_blank'));
-          toast(`Opened invite pages for ${data.botInvites.length} bot(s)`, 'info');
-        }, 500);
-      }
-    } else {
-      deployStep(2); btn.disabled = false;
-      toast(data.error || 'Setup failed', 'error');
-    }
-  } catch(e) {
-    deployStep(2); btn.disabled = false;
-    toast('Could not reach bot API — check Settings', 'error');
-  }
+      if (data.botInvites?.length) setTimeout(() => data.botInvites.forEach(b => window.open(b.url,'_blank')), 500);
+    } else { deployStep(2); btn.disabled = false; toast(data.error || 'Setup failed', 'error'); }
+  } catch(e) { deployStep(2); btn.disabled = false; toast('Could not reach bot API — check Settings', 'error'); }
 }
 
 async function requestTransfer() {
@@ -1365,15 +1365,15 @@ async function requestTransfer() {
   if (!target) { toast('Enter a Discord User ID', 'error'); return; }
   const s = state.servers.find(x => x.id === state.transferServerId);
   try {
-    await _apiFetch(`${state.apiBase}/api/transfer-ownership`, {
-      method: 'POST',
-      body:   JSON.stringify({ serverId: s.serverId, targetUserId: target }),
+    const res  = await _apiFetch(`${state.apiBase}/api/transfer-ownership`, {
+      method: 'POST', body: JSON.stringify({ serverId: s.serverId, targetUserId: target }),
     });
-  } catch(_) {}
-  s.status = 'pending_transfer'; s.transferTarget = target;
-  renderServersList(); renderDashboard();
-  closeModal('transfer-modal');
-  toast('Transfer requested — bot will handle it', 'success');
+    const data = await res.json();
+    if (data.success) {
+      s.status = 'pending_transfer'; renderServersList(); renderDashboard();
+      closeModal('transfer-modal'); toast('Transfer requested!', 'success');
+    } else { toast(data.error || 'Transfer failed', 'error'); }
+  } catch(e) { toast('Could not reach bot API', 'error'); }
 }
 
 async function fetchDiscordTemplate() {
@@ -1382,18 +1382,17 @@ async function fetchDiscordTemplate() {
   const match = raw.match(/(?:discord\.new\/|discord\.com\/template\/)([A-Za-z0-9]+)/) || raw.match(/^([A-Za-z0-9]+)$/);
   if (!match) { showImportError('Invalid URL. Use a discord.new/... or discord.com/template/... link.'); return; }
   const code = match[1];
-  document.getElementById('import-preview').style.display   = 'none';
-  document.getElementById('import-error').style.display     = 'none';
-  document.getElementById('import-loading').style.display   = '';
-  document.getElementById('import-fetch-btn').disabled      = true;
+  document.getElementById('import-preview').style.display = 'none';
+  document.getElementById('import-error').style.display   = 'none';
+  document.getElementById('import-loading').style.display = '';
+  document.getElementById('import-fetch-btn').disabled    = true;
   try {
     const res  = await _apiFetch(`${state.apiBase}/api/fetch-template?code=${encodeURIComponent(code)}`);
     const data = await res.json();
-    document.getElementById('import-loading').style.display  = 'none';
-    document.getElementById('import-fetch-btn').disabled     = false;
+    document.getElementById('import-loading').style.display = 'none';
+    document.getElementById('import-fetch-btn').disabled    = false;
     if (!data.success) { showImportError(data.error || 'Failed to fetch template'); return; }
-    _importedTemplateData = data.template;
-    showImportPreview(data.template);
+    _importedTemplateData = data.template; showImportPreview(data.template);
   } catch(e) {
     document.getElementById('import-loading').style.display = 'none';
     document.getElementById('import-fetch-btn').disabled    = false;
@@ -1402,16 +1401,11 @@ async function fetchDiscordTemplate() {
 }
 
 // ─── STARTUP ──────────────────────────────────────────────────────
-// Load saved API settings
 state.apiBase = localStorage.getItem('sf_api_base') || 'http://localhost:5000';
 state.secret  = localStorage.getItem('sf_secret')  || '';
 
-// Check for existing session (survives page refresh but not tab close)
 const _existingSession = getSession();
-if (_existingSession) {
-  showApp(_existingSession);
-}
-// Otherwise the login screen is already visible
+if (_existingSession) showApp(_existingSession);
 </script>
 </body>
 </html>
